@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import Boolean, DateTime, Float, ForeignKey, Integer, String
+from sqlalchemy import BigInteger, Boolean, DateTime, Float, ForeignKey, Integer, String
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -21,6 +21,8 @@ class Team(Base):
     rpm_limit: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
     budget_inr: Mapped[float] = mapped_column(Float, default=1000.0, nullable=False)
     spent_inr: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    budget_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    tokens_used: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     blocked_topics: Mapped[list[str]] = mapped_column(JSONB, default=list, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)

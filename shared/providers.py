@@ -12,6 +12,9 @@ class ProviderConfig:
     fallback_model: str
     input_cost_per_1m_usd: float = 0.0
     output_cost_per_1m_usd: float = 0.0
+    cost_rank: int = 1
+    speed_rank: int = 2
+    quality_rank: int = 2
     extra_headers: dict[str, str] | None = None
 
 
@@ -25,6 +28,9 @@ def get_providers() -> list[ProviderConfig]:
             api_key=settings.openrouter_api_key,
             default_model=settings.openrouter_default_model,
             fallback_model=settings.openrouter_fallback_model,
+            cost_rank=1,
+            speed_rank=2,
+            quality_rank=1,
             extra_headers={"X-Title": "Tomato AI Platform"},
         )
     ]
@@ -39,6 +45,9 @@ def get_providers() -> list[ProviderConfig]:
                 fallback_model=settings.groq_default_model,
                 input_cost_per_1m_usd=0.59,
                 output_cost_per_1m_usd=0.79,
+                cost_rank=2,
+                speed_rank=1,
+                quality_rank=2,
             )
         )
 

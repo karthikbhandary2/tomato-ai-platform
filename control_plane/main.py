@@ -83,6 +83,8 @@ async def list_teams(db: AsyncSession = Depends(get_db)) -> list[dict]:
             "rpm_limit": t.rpm_limit,
             "budget_inr": t.budget_inr,
             "spent_inr": t.spent_inr,
+            "budget_tokens": t.budget_tokens,
+            "tokens_used": t.tokens_used,
             "blocked_topics": t.blocked_topics,
             "is_active": t.is_active,
             "created_at": t.created_at.isoformat(),

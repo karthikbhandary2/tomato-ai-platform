@@ -27,3 +27,5 @@ async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(text("ALTER TABLE teams ADD COLUMN IF NOT EXISTS budget_tokens BIGINT"))
+        await conn.execute(text("ALTER TABLE teams ADD COLUMN IF NOT EXISTS tokens_used BIGINT NOT NULL DEFAULT 0"))
