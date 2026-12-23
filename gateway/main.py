@@ -7,7 +7,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from gateway.auth import authenticate_key
+from gateway.cache import cache_stats, lookup_cache, messages_to_cache_text, should_use_cache, store_cache
 from gateway.circuit_breaker import CircuitBreaker
+from gateway.guardrails import (
+    build_repair_messages,
+    check_blocked_topics,
+    extract_json_schema,
+    redact_messages,
+    validate_json_content,
+)
 from gateway.limits import check_budget, check_rate_limit, close_redis, record_usage
 from gateway.router import build_route_candidates, parse_chaos_failed_provider
 from gateway.upstream import call_chat_completion, iter_stream_and_close, open_stream_chat_completion
@@ -33,7 +41,7 @@ async def lifespan(_app: FastAPI):
     await close_redis()
 
 
-app = FastAPI(title="Tomato AI Platform: Gateway", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Tomato AI Platform: Gateway", version="0.3.0", lifespan=lifespan)
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -50,12 +58,26 @@ async def _backoff(attempt: int) -> None:
     await asyncio.sleep(delay)
 
 
-def _error_json_response(status_code: int, message: str, error_type: str, headers: dict[str, str] | None = None) -> JSONResponse:
+def _error_json_response(
+    status_code: int,
+    message: str,
+    error_type: str,
+    headers: dict[str, str] | None = None,
+) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
         content={"error": {"message": message, "type": error_type}},
         headers=headers,
     )
+
+
+def _extract_assistant_content(body: dict) -> str | None:
+    choices = body.get("choices")
+    if isinstance(choices, list) and choices:
+        msg = choices[0].get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+            return msg["content"]
+    return None
 
 
 @app.get("/health")
@@ -65,6 +87,7 @@ async def health() -> dict[str, object]:
         "service": "gateway",
         "providers": list_provider_names(),
         "circuit_breakers": circuit_breaker.snapshot(),
+        "cache": cache_stats.snapshot(),
     }
 
 
@@ -90,6 +113,40 @@ async def chat_completions(
     if budget_error is not None:
         return _error_json_response(status.HTTP_429_TOO_MANY_REQUESTS, budget_error, "budget_exceeded")
 
+    blocked = check_blocked_topics(request.messages, team.blocked_topics or [])
+    if blocked is not None:
+        return _error_json_response(
+            status.HTTP_400_BAD_REQUEST,
+            f"Request blocked by team policy: topic '{blocked}' is not allowed.",
+            "policy_violation",
+        )
+
+    redacted_messages, pii_count = redact_messages(request.messages)
+    base_headers = {"X-Tomato-PII-Redacted": str(pii_count)} if pii_count > 0 else {}
+
+    model_key = f"{request.model}:{team.routing_policy}"
+    use_cache = should_use_cache(request) and x_tomato_chaos is None
+    cache_text = messages_to_cache_text(redacted_messages) if use_cache else ""
+
+    if use_cache:
+        hit = await lookup_cache(team.id, model_key, cache_text)
+        if hit is not None:
+            cached_body, similarity = hit
+            cache_stats.record_hit()
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content=cached_body,
+                headers={
+                    **base_headers,
+                    "X-Tomato-Cache": "hit",
+                    "X-Tomato-Cache-Similarity": str(similarity),
+                    "X-Tomato-Policy": team.routing_policy,
+                },
+            )
+        cache_stats.record_miss()
+    else:
+        cache_stats.record_skip()
+
     candidates = build_route_candidates(get_providers(), team.routing_policy, request.model)
     if not candidates:
         raise HTTPException(
@@ -99,6 +156,8 @@ async def chat_completions(
 
     chaos_failed_provider = parse_chaos_failed_provider(x_tomato_chaos)
     payload = request.model_dump(exclude_none=True)
+    payload["messages"] = redacted_messages
+    schema = extract_json_schema(request.response_format)
     client = _get_client()
 
     fallback_used = False
@@ -132,10 +191,16 @@ async def chat_completions(
                         try:
                             last_error_body = upstream_resp.json()
                         except ValueError:
-                            last_error_body = {"error": {"message": error_bytes.decode(errors="ignore"), "type": "upstream_error"}}
+                            last_error_body = {
+                                "error": {"message": error_bytes.decode(errors="ignore"), "type": "upstream_error"}
+                            }
 
                         if not _is_retryable_status(upstream_resp.status_code):
-                            return JSONResponse(status_code=upstream_resp.status_code, content=last_error_body)
+                            return JSONResponse(
+                                status_code=upstream_resp.status_code,
+                                content=last_error_body,
+                                headers=base_headers,
+                            )
 
                         circuit_breaker.record_failure(provider.name)
                         if attempt < _MAX_RETRIES_PER_CANDIDATE:
@@ -152,7 +217,9 @@ async def chat_completions(
                         iter_stream_and_close(upstream_resp, on_usage=_record_stream_usage),
                         media_type="text/event-stream",
                         headers={
+                            **base_headers,
                             "Cache-Control": "no-cache",
+                            "X-Tomato-Cache": "skip",
                             "X-Tomato-Provider": provider.name,
                             "X-Tomato-Model": candidate.model,
                             "X-Tomato-Fallback": str(fallback_used).lower(),
@@ -169,7 +236,11 @@ async def chat_completions(
                         last_error_body = {"error": {"message": response.text, "type": "upstream_error"}}
 
                     if not _is_retryable_status(response.status_code):
-                        return JSONResponse(status_code=response.status_code, content=last_error_body)
+                        return JSONResponse(
+                            status_code=response.status_code,
+                            content=last_error_body,
+                            headers=base_headers,
+                        )
 
                     circuit_breaker.record_failure(provider.name)
                     if attempt < _MAX_RETRIES_PER_CANDIDATE:
@@ -186,19 +257,51 @@ async def chat_completions(
                     if isinstance(pt, int) and isinstance(ct, int):
                         await record_usage(team.id, provider, pt, ct)
 
-                return JSONResponse(
-                    status_code=response.status_code,
-                    content=body,
-                    headers={
-                        "X-Tomato-Provider": provider.name,
-                        "X-Tomato-Model": candidate.model,
-                        "X-Tomato-Fallback": str(fallback_used).lower(),
-                        "X-Tomato-Policy": team.routing_policy,
-                    },
-                )
+                response_headers = {
+                    **base_headers,
+                    "X-Tomato-Cache": "miss" if use_cache else "skip",
+                    "X-Tomato-Provider": provider.name,
+                    "X-Tomato-Model": candidate.model,
+                    "X-Tomato-Fallback": str(fallback_used).lower(),
+                    "X-Tomato-Policy": team.routing_policy,
+                }
+
+                schema_valid = True
+                if schema is not None:
+                    content = _extract_assistant_content(body) or ""
+                    validation_err = validate_json_content(content, schema)
+                    if validation_err is not None:
+                        repair_payload = {
+                            **payload,
+                            "messages": build_repair_messages(redacted_messages, content, validation_err, schema),
+                        }
+                        repair_resp = await call_chat_completion(client, provider, candidate.model, repair_payload)
+                        if repair_resp.status_code < 400:
+                            repair_body = repair_resp.json()
+                            repair_usage = repair_body.get("usage")
+                            if isinstance(repair_usage, dict):
+                                rpt = repair_usage.get("prompt_tokens")
+                                rct = repair_usage.get("completion_tokens")
+                                if isinstance(rpt, int) and isinstance(rct, int):
+                                    await record_usage(team.id, provider, rpt, rct)
+                            body = repair_body
+                            response_headers["X-Tomato-Schema-Repair"] = "true"
+                            repaired_content = _extract_assistant_content(body) or ""
+                            schema_valid = validate_json_content(repaired_content, schema) is None
+                        else:
+                            schema_valid = False
+
+                if use_cache and schema_valid:
+                    await store_cache(team.id, model_key, cache_text, body)
+
+                return JSONResponse(status_code=response.status_code, content=body, headers=response_headers)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 circuit_breaker.record_failure(provider.name)
-                last_status = status.HTTP_504_GATEWAY_TIMEOUT if isinstance(exc, httpx.TimeoutException) else status.HTTP_502_BAD_GATEWAY
+                last_status = (
+                    status.HTTP_504_GATEWAY_TIMEOUT
+                    if isinstance(exc, httpx.TimeoutException)
+                    else status.HTTP_502_BAD_GATEWAY
+                )
                 last_error_body = None
                 last_error_message = f"Upstream error on '{provider.name}': {exc}"
                 if attempt < _MAX_RETRIES_PER_CANDIDATE:
@@ -210,11 +313,11 @@ async def chat_completions(
         return JSONResponse(
             status_code=last_status,
             content=last_error_body,
-            headers={"X-Tomato-Fallback": str(fallback_used).lower()},
+            headers={**base_headers, "X-Tomato-Fallback": str(fallback_used).lower()},
         )
     return _error_json_response(
         last_status,
         last_error_message,
         "upstream_unavailable",
-        headers={"X-Tomato-Fallback": str(fallback_used).lower()},
+        headers={**base_headers, "X-Tomato-Fallback": str(fallback_used).lower()},
     )

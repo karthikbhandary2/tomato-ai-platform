@@ -123,6 +123,7 @@ def test_gateway_chaos_header_fails_over_to_second_provider(monkeypatch):
                 spent_inr=0.0,
                 budget_tokens=None,
                 tokens_used=0,
+                blocked_topics=[],
             ),
         )
 

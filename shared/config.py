@@ -22,6 +22,10 @@ class Settings(BaseSettings):
     usd_to_inr: float = 84.0
     upstream_timeout_seconds: float = 30.0
 
+    cache_enabled: bool = True
+    cache_similarity_threshold: float = 0.90
+    cache_ttl_seconds: int = 3600
+
 
 @lru_cache
 def get_settings() -> Settings:
