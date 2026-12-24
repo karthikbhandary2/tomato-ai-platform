@@ -16,6 +16,9 @@ dependencies = [
     "redis>=5.2.0,<6.0.0",
     "python-dotenv>=1.0.1,<2.0.0",
     "jsonschema>=4.23.0,<5.0.0",
+    "streamlit>=1.40.0,<2.0.0",
+    "plotly>=5.24.0,<6.0.0",
+    "pandas>=2.2.0,<3.0.0",
 ]
 
 [dependency-groups]

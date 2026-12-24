@@ -1,5 +1,6 @@
 import asyncio
 import random
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -18,9 +19,10 @@ from gateway.guardrails import (
 )
 from gateway.limits import check_budget, check_rate_limit, close_redis, record_usage
 from gateway.router import build_route_candidates, parse_chaos_failed_provider
+from gateway.tracing import enqueue_trace
 from gateway.upstream import call_chat_completion, iter_stream_and_close, open_stream_chat_completion
 from shared.models import ApiKey, Team
-from shared.providers import get_providers, list_provider_names
+from shared.providers import estimate_cost_inr, get_providers, list_provider_names
 from shared.schemas import ChatCompletionRequest
 
 _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
@@ -41,7 +43,7 @@ async def lifespan(_app: FastAPI):
     await close_redis()
 
 
-app = FastAPI(title="Tomato AI Platform: Gateway", version="0.3.0", lifespan=lifespan)
+app = FastAPI(title="Tomato AI Platform: Gateway", version="0.4.0", lifespan=lifespan)
 
 
 def _get_client() -> httpx.AsyncClient:
@@ -56,6 +58,13 @@ def _is_retryable_status(code: int) -> bool:
 async def _backoff(attempt: int) -> None:
     delay = _BACKOFF_BASE_SECONDS * (2**attempt) + random.uniform(0, 0.05)
     await asyncio.sleep(delay)
+
+
+def _emit_trace(payload: dict) -> None:
+    try:
+        asyncio.get_running_loop().create_task(enqueue_trace(payload))
+    except RuntimeError:
+        pass
 
 
 def _error_json_response(
@@ -97,11 +106,46 @@ async def chat_completions(
     auth: tuple[ApiKey, Team] = Depends(authenticate_key),
     x_tomato_chaos: str | None = Header(default=None),
 ):
+    started_at = time.perf_counter()
     api_key, team = auth
+
+    def trace(
+        *,
+        status_code: int,
+        provider_name: str | None = None,
+        model_name: str | None = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cost_inr: float = 0.0,
+        cache_hit: bool = False,
+        fallback_used: bool = False,
+        pii_redacted_count: int = 0,
+        error_type: str | None = None,
+    ) -> None:
+        _emit_trace(
+            {
+                "team_id": team.id,
+                "api_key_id": api_key.id,
+                "route_policy": team.routing_policy,
+                "requested_model": request.model,
+                "provider": provider_name,
+                "model": model_name,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "cost_inr": cost_inr,
+                "latency_ms": round((time.perf_counter() - started_at) * 1000.0, 2),
+                "status_code": status_code,
+                "cache_hit": cache_hit,
+                "fallback_used": fallback_used,
+                "pii_redacted_count": pii_redacted_count,
+                "error_type": error_type,
+            }
+        )
 
     rpm_limit = api_key.rpm_limit or team.rpm_limit
     allowed, retry_after = await check_rate_limit(api_key.id, rpm_limit)
     if not allowed:
+        trace(status_code=status.HTTP_429_TOO_MANY_REQUESTS, error_type="rate_limit_exceeded")
         return _error_json_response(
             status.HTTP_429_TOO_MANY_REQUESTS,
             f"Rate limit exceeded ({rpm_limit} RPM). Retry in {retry_after}s.",
@@ -111,10 +155,12 @@ async def chat_completions(
 
     budget_error = check_budget(team)
     if budget_error is not None:
+        trace(status_code=status.HTTP_429_TOO_MANY_REQUESTS, error_type="budget_exceeded")
         return _error_json_response(status.HTTP_429_TOO_MANY_REQUESTS, budget_error, "budget_exceeded")
 
     blocked = check_blocked_topics(request.messages, team.blocked_topics or [])
     if blocked is not None:
+        trace(status_code=status.HTTP_400_BAD_REQUEST, error_type="policy_violation")
         return _error_json_response(
             status.HTTP_400_BAD_REQUEST,
             f"Request blocked by team policy: topic '{blocked}' is not allowed.",
@@ -133,6 +179,13 @@ async def chat_completions(
         if hit is not None:
             cached_body, similarity = hit
             cache_stats.record_hit()
+            trace(
+                status_code=status.HTTP_200_OK,
+                model_name=cached_body.get("model"),
+                provider_name="cache",
+                cache_hit=True,
+                pii_redacted_count=pii_count,
+            )
             return JSONResponse(
                 status_code=status.HTTP_200_OK,
                 content=cached_body,
@@ -149,6 +202,7 @@ async def chat_completions(
 
     candidates = build_route_candidates(get_providers(), team.routing_policy, request.model)
     if not candidates:
+        trace(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, pii_redacted_count=pii_count, error_type="no_providers")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail={"error": {"message": "No LLM providers configured", "type": "server_error"}},
@@ -196,6 +250,14 @@ async def chat_completions(
                             }
 
                         if not _is_retryable_status(upstream_resp.status_code):
+                            trace(
+                                status_code=upstream_resp.status_code,
+                                provider_name=provider.name,
+                                model_name=candidate.model,
+                                fallback_used=fallback_used,
+                                pii_redacted_count=pii_count,
+                                error_type="upstream_error",
+                            )
                             return JSONResponse(
                                 status_code=upstream_resp.status_code,
                                 content=last_error_body,
@@ -209,9 +271,21 @@ async def chat_completions(
                         break
 
                     circuit_breaker.record_success(provider.name)
+                    stream_usage = {"pt": 0, "ct": 0, "cost": 0.0}
 
-                    async def _record_stream_usage(pt: int, ct: int, p=provider) -> None:
-                        await record_usage(team.id, p, pt, ct)
+                    async def _record_stream_usage(pt: int, ct: int, p=provider, m=candidate.model, fb=fallback_used) -> None:
+                        cost = await record_usage(team.id, p, pt, ct)
+                        stream_usage["pt"], stream_usage["ct"], stream_usage["cost"] = pt, ct, cost
+                        trace(
+                            status_code=status.HTTP_200_OK,
+                            provider_name=p.name,
+                            model_name=m,
+                            prompt_tokens=pt,
+                            completion_tokens=ct,
+                            cost_inr=cost,
+                            fallback_used=fb,
+                            pii_redacted_count=pii_count,
+                        )
 
                     return StreamingResponse(
                         iter_stream_and_close(upstream_resp, on_usage=_record_stream_usage),
@@ -236,6 +310,14 @@ async def chat_completions(
                         last_error_body = {"error": {"message": response.text, "type": "upstream_error"}}
 
                     if not _is_retryable_status(response.status_code):
+                        trace(
+                            status_code=response.status_code,
+                            provider_name=provider.name,
+                            model_name=candidate.model,
+                            fallback_used=fallback_used,
+                            pii_redacted_count=pii_count,
+                            error_type="upstream_error",
+                        )
                         return JSONResponse(
                             status_code=response.status_code,
                             content=last_error_body,
@@ -250,12 +332,17 @@ async def chat_completions(
 
                 circuit_breaker.record_success(provider.name)
                 body = response.json()
+                total_pt = 0
+                total_ct = 0
+                total_cost = 0.0
                 usage = body.get("usage")
                 if isinstance(usage, dict):
                     pt = usage.get("prompt_tokens")
                     ct = usage.get("completion_tokens")
                     if isinstance(pt, int) and isinstance(ct, int):
-                        await record_usage(team.id, provider, pt, ct)
+                        total_pt += pt
+                        total_ct += ct
+                        total_cost += await record_usage(team.id, provider, pt, ct)
 
                 response_headers = {
                     **base_headers,
@@ -283,7 +370,9 @@ async def chat_completions(
                                 rpt = repair_usage.get("prompt_tokens")
                                 rct = repair_usage.get("completion_tokens")
                                 if isinstance(rpt, int) and isinstance(rct, int):
-                                    await record_usage(team.id, provider, rpt, rct)
+                                    total_pt += rpt
+                                    total_ct += rct
+                                    total_cost += await record_usage(team.id, provider, rpt, rct)
                             body = repair_body
                             response_headers["X-Tomato-Schema-Repair"] = "true"
                             repaired_content = _extract_assistant_content(body) or ""
@@ -294,6 +383,16 @@ async def chat_completions(
                 if use_cache and schema_valid:
                     await store_cache(team.id, model_key, cache_text, body)
 
+                trace(
+                    status_code=response.status_code,
+                    provider_name=provider.name,
+                    model_name=candidate.model,
+                    prompt_tokens=total_pt,
+                    completion_tokens=total_ct,
+                    cost_inr=total_cost or estimate_cost_inr(provider, total_pt, total_ct),
+                    fallback_used=fallback_used,
+                    pii_redacted_count=pii_count,
+                )
                 return JSONResponse(status_code=response.status_code, content=body, headers=response_headers)
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 circuit_breaker.record_failure(provider.name)
@@ -309,6 +408,12 @@ async def chat_completions(
                     continue
                 break
 
+    trace(
+        status_code=last_status,
+        fallback_used=fallback_used,
+        pii_redacted_count=pii_count,
+        error_type="upstream_unavailable",
+    )
     if last_error_body is not None:
         return JSONResponse(
             status_code=last_status,

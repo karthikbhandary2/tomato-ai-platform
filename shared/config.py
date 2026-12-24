@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     cache_similarity_threshold: float = 0.90
     cache_ttl_seconds: int = 3600
 
+    trace_stream_key: str = "tomato:traces"
+    gateway_url: str = "http://localhost:8000"
+
 
 @lru_cache
 def get_settings() -> Settings:
