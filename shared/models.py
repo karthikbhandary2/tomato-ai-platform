@@ -116,3 +116,17 @@ class EvalRun(Base):
     results: Mapped[list[dict]] = mapped_column(JSONB, nullable=False, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class Order(Base):
+    __tablename__ = "orders"
+
+    order_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    customer_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    item: Mapped[str] = mapped_column(String(200), nullable=False)
+    amount_inr: Mapped[float] = mapped_column(Float, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="delivered")
+    days_since_delivery: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    refund_status: Mapped[str] = mapped_column(String(32), nullable=False, default="none")
+    refund_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, nullable=False)

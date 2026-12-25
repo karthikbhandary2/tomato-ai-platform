@@ -78,9 +78,9 @@ def api_patch(path: str, payload: dict):
 st.title("Tomato AI Platform")
 st.caption("Internal LLM gateway control plane, observability, and prompt evals.")
 
-tab_overview, tab_teams, tab_prompts = st.tabs(["Overview", "Teams and keys", "Prompts and evals"])
+page = st.sidebar.radio("Navigation", ["Overview", "Teams and keys", "Prompts and evals"])
 
-with tab_overview:
+if page == "Overview":
     try:
         metrics = api_get("/api/metrics")
         traces = api_get("/api/traces", params={"limit": 100})
@@ -157,7 +157,7 @@ with tab_overview:
             ]
             st.dataframe(df_traces[[c for c in display_cols if c in df_traces.columns]], use_container_width=True)
 
-with tab_teams:
+elif page == "Teams and keys":
     try:
         teams = api_get("/api/teams")
     except Exception as exc:
@@ -223,7 +223,7 @@ with tab_teams:
                 except Exception as exc:
                     st.error(f"Update failed: {exc}")
 
-with tab_prompts:
+elif page == "Prompts and evals":
     try:
         prompts = api_get("/api/prompts")
         datasets = api_get("/api/evals/datasets")
