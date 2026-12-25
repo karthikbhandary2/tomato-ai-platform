@@ -53,6 +53,47 @@ uv run python -m agent.refund_agent \
   --message "Please refund ORD-101, wrong item delivered."
 ```
 
+## Test Access and Live Endpoints
+
+- **Gateway:** `https://gateway.karthikbhandary.com`
+- **Control Plane:** `https://control.karthikbhandary.com`
+- **Dashboard:** Streamlit Community Cloud (no separate user login; uses the Control Plane API directly).
+
+Mint a test API key against the deployed or local Control Plane:
+
+```bash
+curl -s -X POST https://control.karthikbhandary.com/api/eval/team \
+  -H "Content-Type: application/json" \
+  -d '{"rpm": 60, "budget_inr": 500, "blocked_topics": ["competitor pricing"]}'
+```
+
+## Feature Status
+
+| Requirement | Status | Notes |
+|---|---|---|
+| M1 Gateway (streaming + tool calls, >=2 providers) | Done | `openrouter` and `groq` behind `POST /v1/chat/completions` with per-team keys |
+| M2 Routing and resilience | Done | Policies (`cheapest`, `fastest`, `best quality`), retries with backoff, circuit breaker, `X-Tomato-Chaos` verified live failing over from `openrouter` to `groq` |
+| M3 Budgets and rate limits | Done | Redis sliding-window RPM (`429` + `Retry-After`), INR/token budgets, exact provider token accounting |
+| M4 Semantic cache | Done | Per-team `pgvector` cache with configurable threshold/TTL, safe bypass rules, and hit-rate metric |
+| M5 Guardrails | Done | Email, Aadhaar, PAN, and phone redaction; blocked topics; JSON-schema validation with 1 repair retry |
+| M6 Prompt registry and evals | Done | Versioned `{{var}}` prompts, zero-deploy promotion, eval datasets, background comparison runner |
+| M7 Observability | Done | Async Redis Streams -> Postgres trace pipeline, `/api/traces`, `/api/metrics` (p50/p95, error rate, spend by team), Streamlit dashboard |
+| M8 Reference agent | Done | Refund-resolution agent (`agent/refund_agent.py`) calling the gateway only over mock Postgres `orders` |
+| G1 Admin UI | Done | Streamlit dashboard (`Overview`, `Teams and keys`, `Prompts and evals`) |
+| G2 Load test | Done | 50 concurrent SSE streams: p50 `32.12 ms`, p95 `52.55 ms` (see below) |
+| G3 Shadow traffic | Not built | Out of scope for the 5-day build |
+| Bonus (MCP, A/B, Hindi PII) | Not built | Listed as next steps |
+
+## AI Usage Log
+
+Built with Antigravity (Gemini) as an AI pair programmer across the 5-day plan:
+
+- **Day 1:** Scaffolded the monorepo, `uv` setup, Docker Compose, Postgres+`pgvector` schema, gateway (`POST /v1/chat/completions`), control plane, and `/api/eval/*` hooks; fixed a streaming error-handling bug where upstream `429`s closed SSE early.
+- **Day 2:** Implemented routing policies, circuit breaker, jittered retries/backoff, `X-Tomato-Chaos`, Redis sliding-window RPM limits, token/INR accounting, and `tests/test_day2.py`.
+- **Day 3:** Implemented PII redaction (email, Aadhaar, PAN, phone), blocked-topic enforcement, JSON-schema repair retry, per-team `pgvector` semantic cache, and `tests/test_day3.py`.
+- **Day 4:** Implemented async tracing (`gateway -> Redis Stream -> trace_worker -> Postgres`), prompt registry with zero-deploy promotion, `workers/eval_runner.py`, Streamlit dashboard (`clickhouse` dark theme), and `tests/test_day4.py`.
+- **Day 5:** Implemented the refund-resolution agent (`agent/refund_agent.py`), 50-stream load test (`loadtest/load_test.py`), `tests/test_day5.py`, `ARCHITECTURE.md`, and Railway + Cloudflare DNS + Streamlit Cloud deployment setup. All tests and live endpoints were run and verified manually.
+
 ## Load Test (50 Concurrent SSE Streams)
 
 Measured with `PYTHONPATH=. uv run python -m loadtest.load_test` against the FastAPI gateway with an in-process mock SSE upstream (provider latency excluded):

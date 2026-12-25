@@ -98,6 +98,17 @@ To avoid serving wrong or leaked answers:
 - **Unsafe request bypass:** Streaming requests, tool calls, `tool` role messages, `temperature > 0`, and chaos-header requests skip the cache.
 - **Freshness and precision:** Hits require `expires_at > now()` and cosine similarity `>= cache_similarity_threshold` (default `0.90`).
 
+## Trade-offs
+
+| Decision | Chosen | Alternative | Why |
+|---|---|---|---|
+| Data stores | PostgreSQL 16 + `pgvector` and Redis 7 | Postgres + Qdrant + Kafka + ClickHouse | Keeps local Compose and Railway deployment to 2 data stores while covering control-plane CRUD, vector cache, rate limits, and async trace queueing. |
+| Backend language | Python only (`FastAPI`, `httpx`, `Streamlit`) | Go gateway + Next.js UI | Shared schemas and models across gateway, control plane, workers, dashboard, and refund agent; faster to build and maintain in 5 days. |
+| ORM | SQLAlchemy async (`asyncpg`) | Raw `asyncpg` SQL | Declarative models, clean joins (`ApiKey -> Team`), and simple `create_all` bootstrap; slightly more overhead on hot-path auth reads. |
+| Semantic cache embeddings | Local token+trigram L2-normalized hash (`VECTOR(128)`) | Neural embedding API or `sentence-transformers` | Zero ML image bloat and sub-millisecond latency with no extra network hop; lower paraphrase recall than a neural model, isolated in `embed_text()` for easy swap. |
+| Circuit breaker state | In-memory per gateway process | Redis-backed shared state | Zero extra network hop on the hot path; accurate for a single gateway instance, needs Redis sync before horizontal scaling. |
+| Admin UI | Streamlit + Plotly (`st.sidebar.radio`) | Next.js + React | 100% Python and quick to ship for internal ops; uses `st.sidebar.radio` so navigating away from **Teams and keys** reruns the page and clears newly created plaintext API keys. |
+
 ## Scaling Bottlenecks at 10x Traffic
 
 1. **Postgres writes and scans:** `traces` is a single unpartitioned table and `semantic_cache` performs exact cosine-distance scans. Move traces to partitioned Postgres or ClickHouse, and add an HNSW index on `semantic_cache.embedding` (or move to Qdrant).
